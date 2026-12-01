@@ -43,11 +43,15 @@ function Get-PEInfo([byte[]]$Data) {
     $sectionCount = [BitConverter]::ToUInt16($Data, $peOffset + 6)
     $optionalSize = [BitConverter]::ToUInt16($Data, $peOffset + 20)
     $optional = $peOffset + 24
+    if ($optionalSize -lt 112 -or $optional + $optionalSize -gt $Data.Length) {
+        throw 'Invalid PE32+ optional header size.'
+    }
     if ([BitConverter]::ToUInt16($Data, $optional) -ne 0x20b) { throw 'Expected a PE32+ optional header.' }
     $imageBase = [BitConverter]::ToUInt64($Data, $optional + 24)
     $sectionTable = $optional + $optionalSize
     if ($sectionTable + ($sectionCount * 40) -gt $Data.Length) { throw 'PE section table extends past end of file.' }
 
+    $imageEnd = [uint64]($sectionTable + ($sectionCount * 40))
     $sections = [System.Collections.Generic.List[object]]::new()
     for ($i = 0; $i -lt $sectionCount; $i++) {
         $offset = $sectionTable + ($i * 40)
@@ -57,7 +61,9 @@ function Get-PEInfo([byte[]]$Data) {
         $rawSize = [BitConverter]::ToUInt32($Data, $offset + 16)
         $rawOffset = [BitConverter]::ToUInt32($Data, $offset + 20)
         $characteristics = [BitConverter]::ToUInt32($Data, $offset + 36)
-        if ($rawOffset + $rawSize -gt $Data.Length) { throw "Section $name extends past end of file." }
+        $sectionEnd = [uint64]$rawOffset + [uint64]$rawSize
+        if ($sectionEnd -gt $Data.Length) { throw "Section $name extends past end of file." }
+        $imageEnd = [Math]::Max($imageEnd, $sectionEnd)
         $sections.Add([pscustomobject]@{
             Name = $name
             VirtualSize = $virtualSize
@@ -67,7 +73,27 @@ function Get-PEInfo([byte[]]$Data) {
             Executable = (($characteristics -band 0x20000000) -ne 0)
         })
     }
-    return [pscustomobject]@{ ImageBase = $imageBase; Sections = $sections.ToArray() }
+    $securityDirectory = $optional + 144
+    $certificateOffset = 0
+    $certificateSize = 0
+    if ([BitConverter]::ToUInt32($Data, $optional + 108) -gt 4) {
+        if ($optionalSize -lt 152) { throw 'PE certificate directory extends past the optional header.' }
+        $certificateOffset = [BitConverter]::ToUInt32($Data, $securityDirectory)
+        $certificateSize = [BitConverter]::ToUInt32($Data, $securityDirectory + 4)
+        if (($certificateOffset -ne 0 -or $certificateSize -ne 0) -and
+            ($certificateOffset -lt $imageEnd -or $certificateOffset % 8 -ne 0 -or $certificateSize -lt 8 -or
+                [uint64]$certificateOffset + [uint64]$certificateSize -gt $Data.Length)) {
+            throw 'Invalid PE certificate table range.'
+        }
+    }
+    return [pscustomobject]@{
+        ImageBase = $imageBase
+        Sections = $sections.ToArray()
+        ChecksumOffset = $optional + 64
+        SecurityDirectoryOffset = $securityDirectory
+        CertificateOffset = [int]$certificateOffset
+        CertificateSize = [int]$certificateSize
+    }
 }
 
 function Find-MaskedMatches([byte[]]$Data, [int]$Start, [int]$Length, [byte[]]$Pattern, [byte[]]$Mask) {
@@ -166,23 +192,29 @@ if (-not (Test-Path -LiteralPath $SourcePath -PathType Leaf)) {
 }
 $sourceResolved = (Resolve-Path -LiteralPath $SourcePath).Path
 Assert-ClientChild $sourceResolved ([IO.Path]::GetPathRoot($sourceResolved))
-$sourceInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo($sourceResolved)
+$sourceLock = [IO.File]::Open($sourceResolved, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+try {
+    $signatureStatus = (Get-AuthenticodeSignature -LiteralPath $sourceResolved).Status
+    if ($signatureStatus -notin @('NotSigned', 'Valid')) {
+        throw "The source executable failed signature verification ($signatureStatus). No output was written."
+    }
+    $sourceInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo($sourceResolved)
+    $source = [IO.File]::ReadAllBytes($sourceResolved)
+} finally { $sourceLock.Dispose() }
+
 $version = $sourceInfo.ProductVersion
 if ([string]::IsNullOrWhiteSpace($version)) { $version = $sourceInfo.FileVersion }
 if ([string]::IsNullOrWhiteSpace($version)) { throw 'Source executable has no product or file version.' }
 
-$signature = Get-AuthenticodeSignature -FilePath $sourceResolved
-if ($signature.Status -ne 'NotSigned') {
-    throw "Expected an unsigned source executable; signature status is $($signature.Status). No output was written."
-}
-
-$source = [IO.File]::ReadAllBytes($sourceResolved)
 $sourceHash = Get-Sha256Hex $source
 if ($ExpectedSourceHash -and $ExpectedSourceHash -ine $sourceHash) {
     throw 'The official executable changed during the check. Wait for the update to finish and try again.'
 }
 $sourceDirectory = Split-Path -Parent $sourceResolved
 $pe = Get-PEInfo $source
+if ($pe.CertificateSize -gt 0 -and $signatureStatus -ne 'Valid') {
+    throw 'The embedded certificate could not be verified. No output was written.'
+}
 
 # This is the complete 111-byte ICoreWebView2EnvironmentOptions6 getter from 0.7.9/0.7.17.
 # Only its two RIP-relative calls vary between builds; those four-byte displacements are masked.
@@ -220,22 +252,36 @@ for ($i = 0; $i -lt $expectedGetter.Length; $i++) {
 $oldId = 'com.animesss.desktop'
 $newId = 'com.animesss.modktop'
 if ($oldId.Length -ne $newId.Length) { throw 'Application IDs must have equal lengths.' }
+
+# Authenticode authenticates the original bytes. The modified copy is unsigned.
+$outputLength = $source.Length
+if ($pe.CertificateSize -gt 0 -and $pe.CertificateOffset + $pe.CertificateSize -eq $source.Length) {
+    $outputLength = $pe.CertificateOffset
+}
+$patched = [byte[]]::new($outputLength)
+[Array]::Copy($source, $patched, $outputLength)
+if ($pe.CertificateSize -gt 0) {
+    [Array]::Clear($patched, $pe.SecurityDirectoryOffset, 8)
+    if ($pe.CertificateOffset -lt $outputLength) {
+        [Array]::Clear($patched, $pe.CertificateOffset, $pe.CertificateSize)
+    }
+}
+if ($signatureStatus -eq 'Valid') { [Array]::Clear($patched, $pe.ChecksumOffset, 4) }
+
 $asciiOld = [Text.Encoding]::ASCII.GetBytes($oldId)
 $unicodeOld = [Text.Encoding]::Unicode.GetBytes($oldId)
 $asciiNew = [Text.Encoding]::ASCII.GetBytes($newId)
 $unicodeNew = [Text.Encoding]::Unicode.GetBytes($newId)
-$asciiMatches = @(Find-ExactMatches $source $asciiOld)
-$unicodeMatches = @(Find-ExactMatches $source $unicodeOld)
+$asciiMatches = @(Find-ExactMatches $patched $asciiOld)
+$unicodeMatches = @(Find-ExactMatches $patched $unicodeOld)
 $oldIdCount = $asciiMatches.Count + $unicodeMatches.Count
 if ($oldIdCount -lt 1 -or $oldIdCount -gt 8) {
     throw "Expected 1-8 occurrences of the official app ID; found $oldIdCount. No output was written."
 }
-if (@(Find-ExactMatches $source $asciiNew).Count -gt 0 -or @(Find-ExactMatches $source $unicodeNew).Count -gt 0) {
+if (@(Find-ExactMatches $patched $asciiNew).Count -gt 0 -or @(Find-ExactMatches $patched $unicodeNew).Count -gt 0) {
     throw 'Source already contains the modified app ID; refusing to patch a previously modified executable.'
 }
 
-$patched = [byte[]]::new($source.Length)
-[Array]::Copy($source, $patched, $source.Length)
 [Array]::Copy($patchedGetter, 0, $patched, $patchOffset, $patchedGetter.Length)
 foreach ($offset in $asciiMatches) { [Array]::Copy($asciiNew, 0, $patched, $offset, $asciiNew.Length) }
 foreach ($offset in $unicodeMatches) { [Array]::Copy($unicodeNew, 0, $patched, $offset, $unicodeNew.Length) }
@@ -365,7 +411,11 @@ if ($PSCmdlet.ShouldProcess($destination, "Build AnimeSSS $version with Tampermo
                 $null = Copy-CheckedClientFile (Get-Item -LiteralPath $relay) (Join-Path $stage 'animesss-launcher.exe')
             }
 
-            [IO.File]::WriteAllBytes((Join-Path $stage 'animesss-desktop.exe'), $patched)
+            $stageExe = Join-Path $stage 'animesss-desktop.exe'
+            [IO.File]::WriteAllBytes($stageExe, $patched)
+            if ((Get-AuthenticodeSignature -LiteralPath $stageExe).Status -ne 'NotSigned') {
+                throw 'The generated executable could not be verified as unsigned.'
+            }
             $report['client_assets'] = $assets
             $report | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $reportStage -Encoding UTF8
             if ((Get-FileHash -LiteralPath $sourceResolved).Hash -ine $sourceHash) {

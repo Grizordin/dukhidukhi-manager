@@ -218,7 +218,7 @@ public partial class ExtensionManager : Form {
                 using (var running = FindRunningClient()) {
                     if (running != null) return;
                 }
-                status.Text = "Устанавливаю обновление менеджера " + update.Version + "…";
+                status.Text = "Устанавливаю обновление менеджера " + update.DisplayVersion + "…";
                 string installation = Directory.GetParent(root.TrimEnd(Path.DirectorySeparatorChar)).FullName;
                 ManagerUpdate.LaunchInstaller(update, setup, installation);
                 foreach (var popup in popups.ToArray()) popup.Dispose();

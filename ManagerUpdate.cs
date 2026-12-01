@@ -12,7 +12,7 @@ using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 
 static class ManagerUpdate {
-    public const string VersionText = "0.7.36";
+    public const string VersionText = "1.6";
     public const string Repository = "Grizordin/dukhidukhi-manager";
     public const string InstallerName = "DukhiDukhi-Manager-Setup.exe";
     public const string SetupMutex = @"Local\AnimeSSS.DukhiDukhi.Setup";
@@ -35,6 +35,7 @@ static class ManagerUpdate {
 
     internal sealed class Update {
         public Version Version { get; private set; }
+        public string DisplayVersion { get { return Version.ToString(Version.Build == 0 ? 2 : 3); } }
         public Asset Installer { get; private set; }
         public Update(Version version, Asset installer) {
             Version = version;
@@ -44,9 +45,9 @@ static class ManagerUpdate {
 
     internal static Update SelectRelease(Release release, Version installed) {
         if (release == null || release.draft || release.prerelease ||
-            !Regex.IsMatch(release.tag_name ?? "", @"^v[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}$")) return null;
-        var version = Version.Parse(release.tag_name.Substring(1));
-        if (version <= installed) return null;
+            !Regex.IsMatch(release.tag_name ?? "", @"^v[0-9]{1,5}\.[0-9]{1,5}(\.[0-9]{1,5})?$")) return null;
+        var version = NormalizeVersion(Version.Parse(release.tag_name.Substring(1)));
+        if (version <= NormalizeVersion(installed)) return null;
 
         var installers = (release.assets ?? new Asset[0]).Where(asset => asset != null && asset.name == InstallerName).ToArray();
         if (installers.Length != 1) return null;
@@ -56,6 +57,10 @@ static class ManagerUpdate {
             !Regex.IsMatch(installer.digest ?? "", @"^sha256:[0-9a-f]{64}$", RegexOptions.IgnoreCase))
             throw new IOException("В релизе менеджера отсутствуют корректные данные установщика.");
         return new Update(version, installer);
+    }
+
+    static Version NormalizeVersion(Version version) {
+        return new Version(version.Major, version.Minor, Math.Max(0, version.Build));
     }
 
     internal static void VerifyInstaller(Update update, byte[] bytes) {
